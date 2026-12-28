@@ -13,6 +13,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Valet">
 <meta name="valet-api" content="">
+<meta name="valet-sb-url" content="">
+<meta name="valet-sb-key" content="">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;700;800&display=swap" rel="stylesheet">
 <style>
@@ -197,7 +199,7 @@ const find=id=>[...S.items,...S.events,...S.trips,...S.looks].find(r=>r.id===id)
 let col=null;const timers={},chain={};
 const body=r=>{const{pend,...b}=r;return b};
 function setSync(m){$('#sync').textContent={cloud:'Saved privately to your account',local:'Saved on this phone only',wait:'Could not reach saved data. Kept on this phone.'}[m]}
-function syncFail(e){if(e&&['invalid_argument','not_granted','revoked','capability_disabled','capability_removed','quota_exceeded'].includes(e.code)){col=null;setSync('local')}}
+function syncFail(e){if(col&&col.sb)return setSync('wait');if(e&&['invalid_argument','not_granted','revoked','capability_disabled','capability_removed','quota_exceeded'].includes(e.code)){col=null;setSync('local')}}
 function push(id){
   if(!col)return;clearTimeout(timers[id]);
   timers[id]=setTimeout(()=>{const c=col;if(!c)return;
@@ -212,6 +214,7 @@ function put(r,quiet){r.u=Date.now();r.pend=1;const k=LIST[r.kind],i=S[k].findIn
 function drop(r){const k=LIST[r.kind];S[k]=S[k].filter(x=>x.id!==r.id);tomb.push(r.id);persist();pushDel(r.id);render();
   toast(`Removed ${r.name||r.title||'entry'}`,()=>put({...r,id:uid()}))}
 async function initSync(){
+  if(ALONE)return initAccount();
   if(!window.claude?.use)return setSync('local');
   let db,user,id;
   try{[db,user]=await Promise.all([claude.use('db'),claude.use('user')]);id=await user?.id()}catch(e){}
@@ -219,6 +222,9 @@ async function initSync(){
   let snap;const c=db.collection('data/users/'+id);
   try{snap=await Promise.race([c.get(),new Promise((_,no)=>setTimeout(()=>no({code:'timeout'}),10000))])}catch(e){return setSync(e&&e.code==='timeout'?'wait':'local')}
   if(snap.metadata&&snap.metadata.fromCache)return setSync('wait');
+  adopt(c,snap);
+}
+function adopt(c,snap){
   const remote=new Map(snap.docs.map(d=>[d.id,JSON.parse(JSON.stringify(d.data()||{}))]));
   col=c;
   for(const k of Object.values(LIST))S[k]=S[k].filter(r=>remote.has(r.id)||r.pend);
@@ -235,6 +241,80 @@ async function initSync(){
 /* ---------- installed on its own site, outside Claude ---------- */
 let ALONE=false;try{ALONE=self===top&&!window.claude&&/^https?:$/.test(location.protocol)}catch(e){}
 if(ALONE&&'serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
+
+/* ---------- accounts on the installed site (Supabase). Off until both meta tags are filled in. ---------- */
+const metaOf=n=>document.querySelector(`meta[name="${n}"]`)?.content||'';
+const SBU=metaOf('valet-sb-url'),SBK=metaOf('valet-sb-key');
+let sb=null,me=null,lastPull=0;
+const sbCol=()=>({sb:1,
+  get:async()=>{const docs=[];for(let from=0;;from+=1000){const{data,error}=await sb.from('records').select('id,data').order('id').range(from,from+999);if(error)throw error;
+    data.forEach(r=>docs.push({id:r.id,data:()=>r.data}));if(data.length<1000)break}return{metadata:{fromCache:false},docs}},
+  doc:id=>({set:async b=>{const{error}=await sb.from('records').upsert({user_id:me.id,id,kind:b.kind,data:b,updated_at:b.u||0},{onConflict:'user_id,id'});if(error)throw error},
+    delete:async()=>{const{error}=await sb.from('records').delete().eq('user_id',me.id).eq('id',id);if(error)throw error}})});
+async function initAccount(){
+  setSync('local');
+  const q=new URLSearchParams(location.search);
+  if(q.get('error')){toast('Sign-in did not complete. Try again, or use email and password.');try{history.replaceState(null,'',location.pathname+location.hash)}catch(e){}}
+  if(!SBU||!SBK)return;
+  try{await new Promise((ok,no)=>{const t=Object.assign(document.createElement('script'),{src:'vendor/supabase-2.120.0.js',onload:ok,onerror:no});document.head.appendChild(t)});
+    sb=window.supabase.createClient(SBU,SBK,{auth:{flowType:'pkce',persistSession:true,autoRefreshToken:true,detectSessionInUrl:true}});
+  }catch(e){sb=null;return}
+  sb.auth.onAuthStateChange((ev,session)=>setTimeout(()=>onSession(session),0));
+  const again=()=>{if(sb&&me&&document.visibilityState==='visible'&&Date.now()-lastPull>30000)pull()};
+  document.addEventListener('visibilitychange',again);addEventListener('online',again);
+  if(ui.tab==='guide')render();
+}
+async function onSession(session){
+  const u=session&&session.user;
+  if(!u){if(me){me=null;col=null;setSync('local');render()}return}
+  if(me&&me.id===u.id)return;
+  me={id:u.id,email:u.email||''};
+  let owner=null;try{owner=localStorage.getItem('valet.owner')}catch(e){}
+  if(owner&&owner!==u.id){S={items:[],events:[],trips:[],looks:[]};tomb=[];persist()}
+  try{localStorage.setItem('valet.owner',u.id)}catch(e){}
+  if(!$('#sheet').hidden&&$('#f-email'))closeSheet();
+  render();await pull();
+}
+async function pull(){
+  lastPull=Date.now();const c=sbCol();
+  try{adopt(c,await c.get())}catch(e){col=null;setSync('wait')}
+}
+function wipeLocal(){S={items:[],events:[],trips:[],looks:[]};tomb=[];persist();try{localStorage.removeItem('valet.owner')}catch(e){}me=null;col=null;setSync('local');render()}
+const unsynced=()=>[...S.items,...S.events,...S.trips,...S.looks].filter(r=>r.pend).length+tomb.length;
+function signInForm(){
+  sheet(`<h3>Sign in</h3><p class="small">An account backs up your closet, events, trips and looks, and brings them to another phone.</p>
+<button type="button" class="btn" data-act="google" style="width:100%;margin-top:12px">Continue with Google</button>
+${navigator.standalone?'<p class="small" style="margin-top:6px">From a home-screen app on iPhone, Google sign-in sometimes fails to come back to the app. If that happens, use email and password below.</p>':''}
+<p style="margin-top:14px;font-weight:700">Or use email and password</p>
+<label>Email<input id="f-email" type="email" autocomplete="email" inputmode="email"></label>
+<label>Password, at least 8 characters<input id="f-pass" type="password" autocomplete="current-password"></label>
+<p id="err" class="miss" style="margin-top:10px" role="alert"></p>
+<div class="row" style="margin-top:8px;justify-content:flex-end"><button type="button" class="btn ghost" data-act="close">Cancel</button><button type="button" class="btn ghost" data-act="signup">Create account</button><button class="btn">Sign in</button></div>`,
+  ()=>emailAuth(false));
+}
+async function emailAuth(create){
+  const email=val('f-email'),password=$('#f-pass').value,err=$('#err');
+  if(!/^\S+@\S+\.\S+$/.test(email)){err.textContent='Enter your email address.';return}
+  if(password.length<8){err.textContent='The password needs at least 8 characters.';return}
+  err.textContent=create?'Creating your account…':'Signing in…';
+  try{const{data,error}=create?await sb.auth.signUp({email,password}):await sb.auth.signInWithPassword({email,password});
+    if(!$('#err'))return;
+    if(error){$('#err').textContent=/fetch|network/i.test(error.message||'')?'Could not reach the account service. Check your connection and try again.':error.message||'That did not work. Check the email and password.';return}
+    if(create&&!data.session)$('#err').textContent='Account created. Open the confirmation link sent to your email, then sign in here.';
+  }catch(e){if($('#err'))$('#err').textContent='Could not reach the account service. Check your connection and try again.'}
+}
+function signOutForm(){
+  const n=unsynced();
+  sheet(`<h3>Sign out</h3><p>Your data stays in your account and is removed from this phone. Sign in again to get it back.</p>${n?`<p class="miss" style="margin-top:8px">${n} change${n>1?'s have':' has'} not reached your account yet. Signing out now loses ${n>1?'them':'it'}. Go online and wait for "Saved privately to your account" first.</p>`:''}${foot(n?'Sign out anyway':'Sign out')}`,
+  async()=>{try{await sb.auth.signOut()}catch(e){}closeSheet();wipeLocal();toast('Signed out')});
+}
+function deleteAccountForm(){
+  sheet(`<h3>Delete my account</h3><p>This permanently deletes your account and everything saved in it: closet, events, trips and looks. It cannot be undone.</p><label>Type DELETE to confirm<input id="f-del" autocomplete="off" autocapitalize="characters"></label>${foot('Delete everything')}`,
+  async()=>{if(val('f-del')!=='DELETE'){$('#err').textContent='Type DELETE in capitals to confirm.';return}
+    $('#err').textContent='Deleting…';
+    try{const{error}=await sb.rpc('delete_my_account');if(error)throw error;try{await sb.auth.signOut()}catch(e){}closeSheet();wipeLocal();toast('Account deleted')}
+    catch(e){if($('#err'))$('#err').textContent='The account could not be deleted. Nothing was removed. Try again when online.'}});
+}
 
 /* ---------- Claude (photo and invitation reading) ---------- */
 let ask=null,canSee=false;
@@ -563,7 +643,9 @@ const LINKS={codes:[['The Black Tux: men\'s dress code types and definitions','h
  cats:[['J.Crew men\'s clothing','https://www.jcrew.com/mens'],['J.Crew men\'s clothing category page','https://www.jcrew.com/ch/mens-clothing.jsp']]};
 const links=k=>`<ul>${LINKS[k].map(([t,u])=>`<li><a href="${u}" target="_blank" rel="noopener">${esc(t)}</a></li>`).join('')}</ul>`;
 function vGuide(){
-  return `<h2>Dress codes, decoded</h2><p class="lede">What each code asks for, most formal first, and whether your closet covers it.</p>
+  const acct=!sb?'':`<div class="card" style="margin:0 0 18px"><h3>Account</h3>${me?`<p>Signed in as <b>${esc(me.email||'your account')}</b>. Your data is backed up and follows you to another phone.</p><div class="row" style="margin-top:8px"><button class="btn ghost" data-act="signout">Sign out</button><button class="btn bad" data-act="delete-account">Delete my account</button></div>`
+   :`<p>Sign in to back up your closet and use it on another phone. The app also works without an account, with everything kept on this phone.</p><div class="row" style="margin-top:8px"><button class="btn" data-act="signin">Sign in or create an account</button></div>`}</div>`;
+  return `${acct}<h2>Dress codes, decoded</h2><p class="lede">What each code asks for, most formal first, and whether your closet covers it.</p>
 ${['blacktie','btoptional','cocktail','bizformal','bizcasual','smartcasual'].map(k=>{const c=CODES[k];return `<div class="card"><h3>${esc(c.name)}</h3><p>${esc(c.sum)} <span class="tag src">From sources</span></p><div style="margin-top:6px">${check(k).map(s=>`<div class="slot"><span class="${s.have.length?'have':'miss'}">${s.have.length?'✓':'✕'}</span><span>${esc(s.need)} <span class="tag ${s.s?'src':''}">${s.s?'From sources':'App default'}</span> <small>${s.have.length?'in closet':'not in closet'}</small></span></div>`).join('')}</div></div>`}).join('')}
 <p class="small" style="margin-top:10px">Sources agree on the order of formality. They differ on whether black tie optional really needs a tuxedo and on how strictly to read "cocktail". White tie is not covered yet because no source for it was confirmed.</p>
 <h3>Where the rules come from</h3>
@@ -575,7 +657,7 @@ ${['blacktie','btoptional','cocktail','bizformal','bizcasual','smartcasual'].map
 <p>A backup is a block of text holding your closet, events, trips and saved looks. Keep a copy somewhere safe, and use it to move to a new phone.</p>
 <div class="row" style="margin-top:8px"><button class="btn ghost" data-act="backup">Back up</button><button class="btn ghost" data-act="restore">Restore</button></div>
 <h3>What this app does with your data</h3>
-<ul><li>Inside Claude, your closet, events, trips and looks are saved privately to your Claude account when the page is allowed to save for you. Installed on its own site, or when it cannot save to an account, they are kept only on this phone. The line at the top says which.</li><li>Data kept only on this phone is lost if the browser's site data is cleared or the app is removed. Back it up above.</li>
+<ul><li>Inside Claude, your closet, events, trips and looks are saved privately to your Claude account when the page is allowed to save for you. Installed on its own site, or when it cannot save to an account, they are kept only on this phone. The line at the top says which.</li><li>Data kept only on this phone is lost if the browser's site data is cleared or the app is removed. Back it up above, or sign in where accounts are offered.</li>${ALONE?'<li><a href="privacy.html">Privacy policy</a></li>':''}
 <li>Photos are sent to Claude to be read and are not kept. Only the list of pieces you confirm is saved.</li>
 <li>Photo and invitation reading can be wrong. Nothing is added until you review it.</li>
 <li>Alerts appear when you open the app. It cannot send a notification to a locked phone.</li></ul>`;
@@ -694,6 +776,11 @@ document.addEventListener('click',ev=>{
   const a=b.dataset.act,r=b.dataset.id?find(b.dataset.id):null;if(!a||a==='tick')return;
   if(a==='close')return closeSheet();
   if(a==='no-piece')return setPiece(ui.pick,null);
+  if(a==='signin')return signInForm();
+  if(a==='signup')return emailAuth(true);
+  if(a==='google')return sb.auth.signInWithOAuth({provider:'google',options:{redirectTo:location.origin+location.pathname}}).then(r=>{if(r.error&&$('#err'))$('#err').textContent=r.error.message},()=>{if($('#err'))$('#err').textContent='Could not reach Google sign-in.'});
+  if(a==='signout')return signOutForm();
+  if(a==='delete-account')return deleteAccountForm();
   if(a==='backup')return backupForm();
   if(a==='restore')return restoreForm();
   if(a==='copy-backup')return navigator.clipboard.writeText(val('f-bak')).then(()=>toast('Backup copied'),()=>{$('#f-bak').select();toast('Select all and copy it by hand')});
